@@ -37,6 +37,7 @@ scene.add(sun);
 const LEVEL_BOUNDARIES = [3.8, 7.6, 11.15];
 const FLOOR_COUNT = 3;
 const STACK_CLEARANCE = 0.14;
+const HORIZONTAL_MODEL_SCALE = 1.5;
 const building = new THREE.Group();
 building.name = 'BuildingWithIndependentFloors';
 scene.add(building);
@@ -267,14 +268,13 @@ function getLevelIndex(worldCenterY) {
 }
 
 function getObjectLevel(obj, worldBounds) {
-  // Blender places each structural slab a little below the room it supports.
-  // Its geometric centre would therefore be classified as the ceiling of the
-  // level underneath. The exported names retain the authoritative floor
-  // number, so use that for slabs and keep height-based grouping for the rest.
+  // A structural slab with number N closes the preceding occupied level:
+  // slab 1 is the ceiling of floor 1, slab 2 closes floor 2, and the roof
+  // closes floor 3. Keep it with N - 1 rather than the rooms above it.
   if (/^roof(?:\s|\.|$)/i.test(obj.name)) return FLOOR_COUNT - 1;
   const slabMatch = obj.name.match(/(?:central )?floor slab(?:\.|\s)+(\d+)/i);
   if (slabMatch) {
-    return THREE.MathUtils.clamp(Number(slabMatch[1]), 0, FLOOR_COUNT - 1);
+    return THREE.MathUtils.clamp(Number(slabMatch[1]) - 1, 0, FLOOR_COUNT - 1);
   }
   return getLevelIndex(worldBounds.getCenter(new THREE.Vector3()).y);
 }
@@ -473,6 +473,10 @@ loader.load(`${import.meta.env.BASE_URL}models/building.glb`, (gltf) => {
     measureLevelAnchors();
     createRoomCallouts(roomLabels);
     fitCamera(building);
+    // Enlarge the diorama footprint without changing its vertical composition:
+    // floor heights, stack gaps, and the top/bottom framing remain unchanged.
+    building.scale.set(HORIZONTAL_MODEL_SCALE, 1, HORIZONTAL_MODEL_SCALE);
+    building.updateMatrixWorld(true);
     progressEl.style.width = '100%';
     percentEl.textContent = '100%';
     statusEl.textContent = 'Модель готова к просмотру';
