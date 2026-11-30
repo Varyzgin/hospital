@@ -36,10 +36,12 @@ scene.add(sun);
 // after loading instead of being baked into the interaction code.
 const LEVEL_BOUNDARIES = [3.8, 7.6, 11.15];
 const FLOOR_COUNT = 3;
+const GROUP_COUNT = FLOOR_COUNT + 1; // three selectable floors plus roof
 // This is the equal visual clearance inside both compact stacks. It is large
 // enough to make neighbouring levels distinct without becoming the expanded
 // gap between the upper and lower groups.
 const STACK_CLEARANCE = 0.55;
+const ROOF_CLEARANCE = 1.25;
 const FLOOR_GEOMETRY_SCALE = 1.5;
 const building = new THREE.Group();
 building.name = 'BuildingWithIndependentFloors';
@@ -79,7 +81,7 @@ function smoothstep(a, b, x) {
 
 function updateFloorLayout() {
   const explode = 1;
-  if (levelAnchors.length !== FLOOR_COUNT) return;
+  if (levelAnchors.length !== GROUP_COUNT) return;
 
   // A fractional activeFloor is not a separate visual mode: it is a blend
   // between two complete "boundary" states. Thus the rising level visibly
@@ -93,7 +95,9 @@ function updateFloorLayout() {
     const previousCenter = previousIndex === boundaryFloor
       ? levelAnchors[boundaryFloor]
       : positionForBoundary(previousIndex, boundaryFloor);
-    const gap = previousIndex === boundaryFloor ? upperStackGap(index) : STACK_CLEARANCE;
+    const gap = previousIndex === boundaryFloor
+      ? upperStackGap(index)
+      : index === FLOOR_COUNT ? ROOF_CLEARANCE : STACK_CLEARANCE;
     return previousCenter + levelHeights[previousIndex] / 2 + gap + levelHeights[index] / 2;
   };
 
@@ -271,14 +275,15 @@ function updateCallouts() {
 function getLevelIndex(worldCenterY) {
   if (worldCenterY < LEVEL_BOUNDARIES[0]) return 0;
   if (worldCenterY < LEVEL_BOUNDARIES[1]) return 1;
-  return FLOOR_COUNT - 1;
+  if (worldCenterY < LEVEL_BOUNDARIES[2]) return FLOOR_COUNT - 1;
+  return GROUP_COUNT - 1;
 }
 
 function getObjectLevel(obj, worldBounds) {
   // The GLB already has authoritative containers. Use only those containers,
   // never a mesh's height: the latter splits a slab from its rooms exactly on
-  // a level boundary. Grounds travel with the human first floor; Roof closes
-  // the third floor.
+  // a level boundary. Grounds travel with the human first floor; the roof is
+  // a separate, non-selectable fourth display group.
   let ancestor = obj;
   while (ancestor) {
     // GLTFLoader sanitises duplicate Blender names (Floor_0.001 becomes
@@ -289,7 +294,7 @@ function getObjectLevel(obj, worldBounds) {
       return THREE.MathUtils.clamp(Number(floorMatch[1]), 0, FLOOR_COUNT - 1);
     }
     if (/^Grounds(?:\s|\.|$)/i.test(sourceName)) return 0;
-    if (/^Roof(?:\s|\.|$)/i.test(sourceName)) return FLOOR_COUNT - 1;
+    if (/^Roof(?:\s|\.|$)/i.test(sourceName)) return GROUP_COUNT - 1;
     ancestor = ancestor.parent;
   }
   return getLevelIndex(worldBounds.getCenter(new THREE.Vector3()).y);
@@ -297,8 +302,8 @@ function getObjectLevel(obj, worldBounds) {
 
 function optimizeByFloor(root) {
   root.updateMatrixWorld(true);
-  const grouped = Array.from({ length: FLOOR_COUNT }, () => new Map());
-  const special = Array.from({ length: FLOOR_COUNT }, () => []);
+  const grouped = Array.from({ length: GROUP_COUNT }, () => new Map());
+  const special = Array.from({ length: GROUP_COUNT }, () => []);
   let mergedCount = 0;
 
   root.traverse((obj) => {
@@ -322,9 +327,9 @@ function optimizeByFloor(root) {
     grouped[level].get(key).geometries.push(geometry);
   });
 
-  for (let level = 0; level < FLOOR_COUNT; level++) {
+  for (let level = 0; level < GROUP_COUNT; level++) {
     const levelRoot = new THREE.Group();
-    levelRoot.name = `Floor_${level + 1}`;
+    levelRoot.name = level < FLOOR_COUNT ? `Floor_${level + 1}` : 'Roof';
     levelRoot.userData.levelIndex = level;
 
     for (const entry of grouped[level].values()) {
