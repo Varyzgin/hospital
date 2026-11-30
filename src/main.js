@@ -36,7 +36,10 @@ scene.add(sun);
 // after loading instead of being baked into the interaction code.
 const LEVEL_BOUNDARIES = [3.8, 7.6, 11.15];
 const FLOOR_COUNT = 3;
-const STACK_CLEARANCE = 0.14;
+// This is the equal visual clearance inside both compact stacks. It is large
+// enough to make neighbouring levels distinct without becoming the expanded
+// gap between the upper and lower groups.
+const STACK_CLEARANCE = 0.55;
 const FLOOR_GEOMETRY_SCALE = 1.5;
 const building = new THREE.Group();
 building.name = 'BuildingWithIndependentFloors';
@@ -272,16 +275,17 @@ function getLevelIndex(worldCenterY) {
 }
 
 function getObjectLevel(obj, worldBounds) {
-  // The GLB already has authoritative parent groups: Floor_0 / Floor_1 /
-  // Floor_2 (and duplicated names such as Floor_1.001). Use that hierarchy
-  // rather than guessing from a mesh centre or a slab's zero-based filename.
-  // Thus Floor_0 is the human "1st floor", and its slab travels with it.
+  // The GLB already has authoritative containers. Use only those containers,
+  // never a mesh's height: the latter splits a slab from its rooms exactly on
+  // a level boundary. Grounds travel with the human first floor; Roof closes
+  // the third floor.
   let ancestor = obj;
   while (ancestor) {
     const floorMatch = ancestor.name.match(/^Floor_(\d+)(?:\.|$)/i);
     if (floorMatch) {
       return THREE.MathUtils.clamp(Number(floorMatch[1]), 0, FLOOR_COUNT - 1);
     }
+    if (/^Grounds(?:\s|\.|$)/i.test(ancestor.name)) return 0;
     if (/^Roof(?:\s|\.|$)/i.test(ancestor.name)) return FLOOR_COUNT - 1;
     ancestor = ancestor.parent;
   }
