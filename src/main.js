@@ -37,7 +37,7 @@ scene.add(sun);
 const LEVEL_BOUNDARIES = [3.8, 7.6, 11.15];
 const FLOOR_COUNT = 3;
 const STACK_CLEARANCE = 0.14;
-const HORIZONTAL_MODEL_SCALE = 1.5;
+const FLOOR_GEOMETRY_SCALE = 1.5;
 const building = new THREE.Group();
 building.name = 'BuildingWithIndependentFloors';
 scene.add(building);
@@ -100,7 +100,7 @@ function updateFloorLayout() {
       positionForBoundary(index, highFloor),
       transition
     );
-    group.position.y = separatedY - group.userData.sourceCenterY;
+    group.position.y = separatedY - group.userData.sourceCenterY * FLOOR_GEOMETRY_SCALE;
   });
 
   // Keep the selected floor in the middle while retaining any user pan. Only
@@ -201,7 +201,7 @@ function measureLevelAnchors() {
     return bounds;
   });
   const sourceAnchors = levelBounds.map((bounds) => bounds.getCenter(new THREE.Vector3()).y);
-  levelHeights = levelBounds.map((bounds) => bounds.getSize(new THREE.Vector3()).y);
+  levelHeights = levelBounds.map((bounds) => bounds.getSize(new THREE.Vector3()).y * FLOOR_GEOMETRY_SCALE);
   if (sourceAnchors.some((value) => !Number.isFinite(value))) {
     throw new Error('Не удалось определить высоту этажей модели.');
   }
@@ -212,6 +212,10 @@ function measureLevelAnchors() {
   }
   floorGroups.forEach((group, index) => {
     group.userData.sourceCenterY = sourceAnchors[index];
+    // Scale each independently around its own vertical centre. The following
+    // layout code then packs their enlarged bounds with unchanged clear gaps.
+    group.scale.setScalar(FLOOR_GEOMETRY_SCALE);
+    group.position.y = sourceAnchors[index] * (1 - FLOOR_GEOMETRY_SCALE);
   });
 }
 
@@ -268,13 +272,18 @@ function getLevelIndex(worldCenterY) {
 }
 
 function getObjectLevel(obj, worldBounds) {
-  // A structural slab with number N closes the preceding occupied level:
-  // slab 1 is the ceiling of floor 1, slab 2 closes floor 2, and the roof
-  // closes floor 3. Keep it with N - 1 rather than the rooms above it.
-  if (/^roof(?:\s|\.|$)/i.test(obj.name)) return FLOOR_COUNT - 1;
-  const slabMatch = obj.name.match(/(?:central )?floor slab(?:\.|\s)+(\d+)/i);
-  if (slabMatch) {
-    return THREE.MathUtils.clamp(Number(slabMatch[1]) - 1, 0, FLOOR_COUNT - 1);
+  // The GLB already has authoritative parent groups: Floor_0 / Floor_1 /
+  // Floor_2 (and duplicated names such as Floor_1.001). Use that hierarchy
+  // rather than guessing from a mesh centre or a slab's zero-based filename.
+  // Thus Floor_0 is the human "1st floor", and its slab travels with it.
+  let ancestor = obj;
+  while (ancestor) {
+    const floorMatch = ancestor.name.match(/^Floor_(\d+)(?:\.|$)/i);
+    if (floorMatch) {
+      return THREE.MathUtils.clamp(Number(floorMatch[1]), 0, FLOOR_COUNT - 1);
+    }
+    if (/^Roof(?:\s|\.|$)/i.test(ancestor.name)) return FLOOR_COUNT - 1;
+    ancestor = ancestor.parent;
   }
   return getLevelIndex(worldBounds.getCenter(new THREE.Vector3()).y);
 }
@@ -473,10 +482,6 @@ loader.load(`${import.meta.env.BASE_URL}models/building.glb`, (gltf) => {
     measureLevelAnchors();
     createRoomCallouts(roomLabels);
     fitCamera(building);
-    // Enlarge the diorama footprint without changing its vertical composition:
-    // floor heights, stack gaps, and the top/bottom framing remain unchanged.
-    building.scale.set(HORIZONTAL_MODEL_SCALE, 1, HORIZONTAL_MODEL_SCALE);
-    building.updateMatrixWorld(true);
     progressEl.style.width = '100%';
     percentEl.textContent = '100%';
     statusEl.textContent = 'Модель готова к просмотру';
