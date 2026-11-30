@@ -158,6 +158,7 @@ function fitCamera(object) {
   const bounds = new THREE.Box3().setFromObject(object);
   if (bounds.isEmpty()) throw new Error('В загруженной модели не обнаружена геометрия.');
   const size = bounds.getSize(new THREE.Vector3());
+  const largest = Math.max(size.x, size.y, size.z);
   modelCenter = bounds.getCenter(new THREE.Vector3());
   const fov = THREE.MathUtils.degToRad(camera.fov);
   // Start as a centred, compact diorama that occupies about half the narrow
@@ -466,7 +467,10 @@ loader.load(`${import.meta.env.BASE_URL}models/building.glb`, (gltf) => {
     measureLevelAnchors();
     createRoomCallouts(roomLabels);
     fitCamera(building);
+    progressEl.style.width = '100%';
+    percentEl.textContent = '100%';
     statusEl.textContent = 'Модель готова к просмотру';
+    errorEl.classList.add('hidden');
     loadingEl.classList.add('hidden');
     document.querySelector('#hint').classList.remove('hidden');
     floorBadge.classList.remove('hidden');
@@ -478,7 +482,9 @@ loader.load(`${import.meta.env.BASE_URL}models/building.glb`, (gltf) => {
   }
 }, (event) => {
   if (event.total > 0) {
-    const value = Math.round((event.loaded / event.total) * 100);
+    // Content-Length can describe a compressed transfer while `loaded` counts
+    // decoded bytes. Never show an impossible progress value above 100%.
+    const value = Math.min(99, Math.max(0, Math.round((event.loaded / event.total) * 100)));
     progressEl.style.width = `${value}%`;
     percentEl.textContent = `${value}%`;
   }
