@@ -53,6 +53,7 @@ let levelHeights = [];
 let layoutTargetY = null;
 let roomCallouts = [];
 let labelScale = 1;
+let framingOffsetY = 0;
 let framePending = false;
 let pointerMap = new Map();
 let gesture = null;
@@ -103,7 +104,10 @@ function updateFloorLayout() {
   // Keep the selected floor in the middle while retaining any user pan. Only
   // the change caused by the floor layout is applied to the camera.
   const focusY = THREE.MathUtils.lerp(levelAnchors[lowFloor], levelAnchors[highFloor], transition);
-  const desiredTargetY = THREE.MathUtils.lerp(modelCenter.y, focusY, explode);
+  // Keep the spread building anchored into the useful viewport: its roof sits
+  // below the header and the lower connected group reaches the lower area,
+  // rather than floating in the middle with unused space underneath.
+  const desiredTargetY = THREE.MathUtils.lerp(modelCenter.y, focusY, explode) + framingOffsetY;
   if (layoutTargetY !== null) {
     const layoutShift = desiredTargetY - layoutTargetY;
     camera.position.y += layoutShift;
@@ -163,7 +167,7 @@ function fitCamera(object) {
   const fov = THREE.MathUtils.degToRad(camera.fov);
   // Start as a centred, compact diorama that occupies about half the narrow
   // viewport dimension, leaving room for screen-space callouts.
-  const halfScreenCoverage = 0.54;
+  const halfScreenCoverage = 0.86;
   fitDistance = Math.max(
     size.y / (2 * Math.tan(fov / 2) * halfScreenCoverage),
     size.x / (2 * Math.tan(fov / 2) * camera.aspect * halfScreenCoverage)
@@ -174,6 +178,9 @@ function fitCamera(object) {
   const direction = new THREE.Vector3(0.12, 0.43, 0.895).normalize();
   camera.position.copy(cameraTarget).addScaledVector(direction, fitDistance);
   camera.lookAt(cameraTarget);
+  camera.updateMatrixWorld();
+  const viewportHeightInY = 2 * fitDistance * Math.tan(fov / 2) / (Math.abs(cameraUp().y) || 1);
+  framingOffsetY = viewportHeightInY * 0.11;
   camera.near = Math.max(largest / 1500, 0.005);
   camera.far = Math.max(largest * 80, 1000);
   camera.updateProjectionMatrix();
@@ -256,6 +263,18 @@ function getLevelIndex(worldCenterY) {
   return 3;
 }
 
+function getObjectLevel(obj, worldBounds) {
+  // Blender places each structural slab a little below the room it supports.
+  // Its geometric centre would therefore be classified as the ceiling of the
+  // level underneath. The exported names retain the authoritative floor
+  // number, so use that for slabs and keep height-based grouping for the rest.
+  const slabMatch = obj.name.match(/(?:central )?floor slab(?:\.|\s)+(\d+)/i);
+  if (slabMatch) {
+    return THREE.MathUtils.clamp(Number(slabMatch[1]), 0, FLOOR_COUNT - 1);
+  }
+  return getLevelIndex(worldBounds.getCenter(new THREE.Vector3()).y);
+}
+
 function optimizeByFloor(root) {
   root.updateMatrixWorld(true);
   const grouped = Array.from({ length: 4 }, () => new Map());
@@ -267,7 +286,7 @@ function optimizeByFloor(root) {
     if (obj.name.startsWith('Label ')) return;
     const sourceMaterials = Array.isArray(obj.material) ? obj.material : [obj.material];
     const worldBounds = new THREE.Box3().setFromObject(obj);
-    const level = getLevelIndex(worldBounds.getCenter(new THREE.Vector3()).y);
+    const level = getObjectLevel(obj, worldBounds);
 
     if (sourceMaterials.length !== 1 || !sourceMaterials[0]) {
       special[level].push(obj);
