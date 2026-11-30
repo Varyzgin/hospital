@@ -281,12 +281,15 @@ function getObjectLevel(obj, worldBounds) {
   // the third floor.
   let ancestor = obj;
   while (ancestor) {
-    const floorMatch = ancestor.name.match(/^Floor_(\d+)(?:\.|$)/i);
+    // GLTFLoader sanitises duplicate Blender names (Floor_0.001 becomes
+    // Floor_0001). Its original, unambiguous name is retained in userData.
+    const sourceName = ancestor.userData?.name || ancestor.name;
+    const floorMatch = sourceName.match(/^Floor_(\d+)(?:\.\d+)?$/i);
     if (floorMatch) {
       return THREE.MathUtils.clamp(Number(floorMatch[1]), 0, FLOOR_COUNT - 1);
     }
-    if (/^Grounds(?:\s|\.|$)/i.test(ancestor.name)) return 0;
-    if (/^Roof(?:\s|\.|$)/i.test(ancestor.name)) return FLOOR_COUNT - 1;
+    if (/^Grounds(?:\s|\.|$)/i.test(sourceName)) return 0;
+    if (/^Roof(?:\s|\.|$)/i.test(sourceName)) return FLOOR_COUNT - 1;
     ancestor = ancestor.parent;
   }
   return getLevelIndex(worldBounds.getCenter(new THREE.Vector3()).y);
