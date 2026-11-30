@@ -43,6 +43,9 @@ const GROUP_COUNT = FLOOR_COUNT + 1; // three selectable floors plus roof
 const STACK_CLEARANCE = 0.55;
 const ROOF_CLEARANCE = 1.25;
 const FLOOR_GEOMETRY_SCALE = 1.5;
+const MIN_SPLIT_ZOOM = 0.72;
+const MAX_SPLIT_ZOOM = 1.48;
+const MAX_CAMERA_PITCH = THREE.MathUtils.degToRad(54);
 const building = new THREE.Group();
 building.name = 'BuildingWithIndependentFloors';
 scene.add(building);
@@ -59,7 +62,9 @@ let levelHeights = [];
 let layoutTargetY = null;
 let roomCallouts = [];
 let labelScale = 1;
+let splitZoom = 1;
 let framingOffsetY = 0;
+let baseCameraPitch = 0;
 let framePending = false;
 let pointerMap = new Map();
 let gesture = null;
@@ -89,25 +94,54 @@ function updateFloorLayout() {
   const lowFloor = Math.floor(activeFloor);
   const highFloor = Math.ceil(activeFloor);
   const transition = activeFloor - lowFloor;
-  const positionForBoundary = (index, boundaryFloor) => {
+  const basePositionForBoundary = (index, boundaryFloor) => {
     if (index <= boundaryFloor) return levelAnchors[index];
     const previousIndex = index - 1;
     const previousCenter = previousIndex === boundaryFloor
       ? levelAnchors[boundaryFloor]
-      : positionForBoundary(previousIndex, boundaryFloor);
+      : basePositionForBoundary(previousIndex, boundaryFloor);
     const gap = previousIndex === boundaryFloor
       ? upperStackGap(index)
       : index === FLOOR_COUNT ? ROOF_CLEARANCE : STACK_CLEARANCE;
     return previousCenter + levelHeights[previousIndex] / 2 + gap + levelHeights[index] / 2;
   };
 
+  // The gap between the two stacks is an anchor, not something we scale. The
+  // lower stack grows down from its upper edge; the upper one grows up from
+  // its lower edge. This makes pinch zoom feel like the building expands into
+  // itself while the readable central separation stays put.
+  const scaledHeight = (index) => levelHeights[index] * splitZoom;
+  const positionsForBoundary = (boundaryFloor) => {
+    const positions = Array(GROUP_COUNT);
+    const baseCurrent = basePositionForBoundary(boundaryFloor, boundaryFloor);
+    const fixedLowerTop = baseCurrent + levelHeights[boundaryFloor] / 2;
+    positions[boundaryFloor] = fixedLowerTop - scaledHeight(boundaryFloor) / 2;
+    for (let index = boundaryFloor - 1; index >= 0; index--) {
+      positions[index] = positions[index + 1] - scaledHeight(index + 1) / 2 -
+        STACK_CLEARANCE - scaledHeight(index) / 2;
+    }
+
+    if (boundaryFloor + 1 < GROUP_COUNT) {
+      const firstUpper = boundaryFloor + 1;
+      const baseUpper = basePositionForBoundary(firstUpper, boundaryFloor);
+      const fixedUpperBottom = baseUpper - levelHeights[firstUpper] / 2;
+      positions[firstUpper] = fixedUpperBottom + scaledHeight(firstUpper) / 2;
+      for (let index = firstUpper + 1; index < GROUP_COUNT; index++) {
+        const gap = index === FLOOR_COUNT ? ROOF_CLEARANCE : STACK_CLEARANCE;
+        positions[index] = positions[index - 1] + scaledHeight(index - 1) / 2 +
+          gap + scaledHeight(index) / 2;
+      }
+    }
+    return positions;
+  };
+  const lowerPositions = positionsForBoundary(lowFloor);
+  const upperPositions = positionsForBoundary(highFloor);
+
   floorGroups.forEach((group, index) => {
-    const separatedY = THREE.MathUtils.lerp(
-      positionForBoundary(index, lowFloor),
-      positionForBoundary(index, highFloor),
-      transition
-    );
-    group.position.y = separatedY - group.userData.sourceCenterY * FLOOR_GEOMETRY_SCALE;
+    const separatedY = THREE.MathUtils.lerp(lowerPositions[index], upperPositions[index], transition);
+    const scale = FLOOR_GEOMETRY_SCALE * splitZoom;
+    group.scale.setScalar(scale);
+    group.position.y = separatedY - group.userData.sourceCenterY * scale;
   });
 
   // Keep the selected floor in the middle while retaining any user pan. Only
@@ -123,11 +157,29 @@ function updateFloorLayout() {
     cameraTarget.y += layoutShift;
   }
   layoutTargetY = desiredTargetY;
+  updateCameraPitch();
 
   const shownFloor = Math.round(activeFloor) + 1;
   floorBadge.textContent = `Этаж ${shownFloor} / ${FLOOR_COUNT}`;
   floorBadge.classList.toggle('is-moving', Math.abs(activeFloor - Math.round(activeFloor)) > 0.025);
   updateCallouts();
+}
+
+function updateCameraPitch() {
+  const offset = camera.position.clone().sub(cameraTarget);
+  const radius = offset.length();
+  if (!radius) return;
+  const yaw = Math.atan2(offset.x, offset.z);
+  const zoomT = (splitZoom - 1) / (MAX_SPLIT_ZOOM - 1);
+  const pitch = THREE.MathUtils.lerp(baseCameraPitch, MAX_CAMERA_PITCH, THREE.MathUtils.clamp(zoomT, 0, 1));
+  const horizontal = Math.cos(pitch) * radius;
+  camera.position.set(
+    cameraTarget.x + Math.sin(yaw) * horizontal,
+    cameraTarget.y + Math.sin(pitch) * radius,
+    cameraTarget.z + Math.cos(yaw) * horizontal
+  );
+  camera.lookAt(cameraTarget);
+  camera.updateMatrixWorld();
 }
 
 // The nearest upper floor is positioned from the viewport, not from a fixed
@@ -191,6 +243,7 @@ function fitCamera(object) {
   camera.position.copy(cameraTarget).addScaledVector(direction, fitDistance);
   camera.lookAt(cameraTarget);
   camera.updateMatrixWorld();
+  baseCameraPitch = Math.asin(THREE.MathUtils.clamp(direction.y, -1, 1));
   const viewportHeightInY = 2 * fitDistance * Math.tan(fov / 2) / (Math.abs(cameraUp().y) || 1);
   framingOffsetY = viewportHeightInY * 0.11;
   camera.near = Math.max(largest / 1500, 0.005);
@@ -431,7 +484,13 @@ function applyTwoFingerGesture() {
   } else if (rotationTravel > 0.8 && rotationTravel > verticalTravel * 1.15 && rotationTravel > pinchTravel * 0.72) {
     building.rotation.y -= twist;
   } else if (pinchTravel > 0.8 && pinchTravel > verticalTravel * 0.85) {
-    labelScale = THREE.MathUtils.clamp(labelScale * (next.distance / gesture.distance), 0.72, 1.8);
+    splitZoom = THREE.MathUtils.clamp(
+      splitZoom * (next.distance / gesture.distance),
+      MIN_SPLIT_ZOOM,
+      MAX_SPLIT_ZOOM
+    );
+    // Keep callouts readable while the geometry changes scale.
+    labelScale = THREE.MathUtils.clamp(1 / Math.sqrt(splitZoom), 0.78, 1.25);
   }
   gesture = { type: 'two', ...next };
 }
@@ -477,6 +536,8 @@ function resetView() {
   cameraTarget.copy(startTarget);
   building.rotation.set(0, 0, 0);
   activeFloor = 1;
+  splitZoom = 1;
+  labelScale = 1;
   snapFloor = null;
   layoutTargetY = modelCenter.y;
   updateFloorLayout();
