@@ -57,6 +57,7 @@ let framingOffsetY = 0;
 let framePending = false;
 let pointerMap = new Map();
 let gesture = null;
+let pendingTwoFingerGesture = false;
 let startCameraPosition = null;
 let startTarget = null;
 const cameraTarget = new THREE.Vector3();
@@ -74,7 +75,7 @@ function smoothstep(a, b, x) {
 
 function updateFloorLayout() {
   const explode = 1;
-  if (levelAnchors.length !== 4) return;
+  if (levelAnchors.length !== FLOOR_COUNT) return;
 
   // A fractional activeFloor is not a separate visual mode: it is a blend
   // between two complete "boundary" states. Thus the rising level visibly
@@ -134,6 +135,9 @@ function upperStackGap(upperIndex) {
 
 function renderFrame() {
   framePending = false;
+  if (pendingTwoFingerGesture && pointerMap.size >= 2 && gesture?.type === 'two') {
+    applyTwoFingerGesture();
+  }
   if (snapFloor !== null) {
     activeFloor += (snapFloor - activeFloor) * 0.19;
     if (Math.abs(snapFloor - activeFloor) < 0.001) {
@@ -259,8 +263,7 @@ function updateCallouts() {
 function getLevelIndex(worldCenterY) {
   if (worldCenterY < LEVEL_BOUNDARIES[0]) return 0;
   if (worldCenterY < LEVEL_BOUNDARIES[1]) return 1;
-  if (worldCenterY < LEVEL_BOUNDARIES[2]) return 2;
-  return 3;
+  return FLOOR_COUNT - 1;
 }
 
 function getObjectLevel(obj, worldBounds) {
@@ -268,6 +271,7 @@ function getObjectLevel(obj, worldBounds) {
   // Its geometric centre would therefore be classified as the ceiling of the
   // level underneath. The exported names retain the authoritative floor
   // number, so use that for slabs and keep height-based grouping for the rest.
+  if (/^roof(?:\s|\.|$)/i.test(obj.name)) return FLOOR_COUNT - 1;
   const slabMatch = obj.name.match(/(?:central )?floor slab(?:\.|\s)+(\d+)/i);
   if (slabMatch) {
     return THREE.MathUtils.clamp(Number(slabMatch[1]), 0, FLOOR_COUNT - 1);
@@ -277,8 +281,8 @@ function getObjectLevel(obj, worldBounds) {
 
 function optimizeByFloor(root) {
   root.updateMatrixWorld(true);
-  const grouped = Array.from({ length: 4 }, () => new Map());
-  const special = Array.from({ length: 4 }, () => []);
+  const grouped = Array.from({ length: FLOOR_COUNT }, () => new Map());
+  const special = Array.from({ length: FLOOR_COUNT }, () => []);
   let mergedCount = 0;
 
   root.traverse((obj) => {
@@ -302,9 +306,9 @@ function optimizeByFloor(root) {
     grouped[level].get(key).geometries.push(geometry);
   });
 
-  for (let level = 0; level < 4; level++) {
+  for (let level = 0; level < FLOOR_COUNT; level++) {
     const levelRoot = new THREE.Group();
-    levelRoot.name = level < 3 ? `Floor_${level + 1}` : 'Roof';
+    levelRoot.name = `Floor_${level + 1}`;
     levelRoot.userData.levelIndex = level;
 
     for (const entry of grouped[level].values()) {
@@ -382,13 +386,33 @@ function rebaseGesture() {
     gesture = { type: 'one', x: p.x, y: p.y };
   } else if (pointerMap.size >= 2) {
     const metrics = twoPointerMetrics();
-    gesture = {
-      type: 'two', mode: null, ...metrics,
-      originCenterY: metrics.centerY,
-      originDistance: metrics.distance,
-      originAngle: metrics.angle
-    };
+    gesture = { type: 'two', ...metrics };
   } else gesture = null;
+  pendingTwoFingerGesture = false;
+}
+
+function applyTwoFingerGesture() {
+  pendingTwoFingerGesture = false;
+  const next = twoPointerMetrics();
+  const dy = next.centerY - gesture.centerY;
+  const twist = normalizeAngle(next.angle - gesture.angle);
+  const pinch = next.distance - gesture.distance;
+
+  // Events for two fingers arrive independently. Processing their combined
+  // state once per animation frame prevents one faster finger from creating a
+  // false rotation. Intent is decided afresh every frame, so a user may rotate,
+  // switch to changing floors, then rotate again without lifting fingers.
+  const rotationTravel = Math.abs(twist) * Math.max(next.distance, gesture.distance) * 0.5;
+  const verticalTravel = Math.abs(dy);
+  const pinchTravel = Math.abs(pinch);
+  if (verticalTravel > 0.45 && verticalTravel > rotationTravel * 0.48 && verticalTravel > pinchTravel * 0.55) {
+    activeFloor = THREE.MathUtils.clamp(activeFloor + dy / 70, 0, FLOOR_COUNT - 1);
+  } else if (rotationTravel > 0.8 && rotationTravel > verticalTravel * 1.15 && rotationTravel > pinchTravel * 0.72) {
+    building.rotation.y -= twist;
+  } else if (pinchTravel > 0.8 && pinchTravel > verticalTravel * 0.85) {
+    labelScale = THREE.MathUtils.clamp(labelScale * (next.distance / gesture.distance), 0.72, 1.8);
+  }
+  gesture = { type: 'two', ...next };
 }
 
 const canvas = renderer.domElement;
@@ -409,44 +433,7 @@ canvas.addEventListener('pointermove', (event) => {
     panByPixels(p.x - gesture.x, p.y - gesture.y);
     gesture = { type: 'one', x: p.x, y: p.y };
   } else if (pointerMap.size >= 2 && gesture?.type === 'two') {
-    const next = twoPointerMetrics();
-    const dy = next.centerY - gesture.centerY;
-    const twist = normalizeAngle(next.angle - gesture.angle);
-    const pinch = next.distance - gesture.distance;
-    const totalDy = next.centerY - gesture.originCenterY;
-    const totalPinch = next.distance - gesture.originDistance;
-    const totalTwist = normalizeAngle(next.angle - gesture.originAngle);
-
-    // Pointer events arrive one finger at a time. Locking the gesture after
-    // its first clear intent prevents a simple two-finger vertical drag from
-    // producing alternating, accidental angle changes.
-    if (!gesture.mode) {
-      if (Math.abs(totalDy) >= 7 && Math.abs(totalDy) > Math.abs(totalPinch) * 0.7 && Math.abs(totalDy) > Math.abs(totalTwist) * 80) {
-        gesture.mode = 'floor';
-      } else if (Math.abs(totalPinch) >= 8 && Math.abs(totalPinch) > Math.abs(totalDy) * 0.8) {
-        gesture.mode = 'zoom';
-      } else if (Math.abs(totalTwist) >= 0.08 && Math.abs(totalDy) < 7 && Math.abs(totalPinch) < 8) {
-        gesture.mode = 'rotate';
-      }
-    }
-
-    if (gesture.mode === 'floor') {
-      // One floor now takes roughly 70 CSS pixels rather than a long scroll.
-      activeFloor = THREE.MathUtils.clamp(activeFloor + dy / 70, 0, FLOOR_COUNT - 1);
-    } else if (gesture.mode === 'rotate') {
-      // Moving fingers clockwise rotates the building clockwise on screen.
-      building.rotation.y -= twist;
-    } else if (gesture.mode === 'zoom' && gesture.distance > 8 && next.distance > 8) {
-      // Pinch changes only the screen-plane room labels; the building keeps
-      // its fixed, centred diorama scale.
-      labelScale = THREE.MathUtils.clamp(labelScale * (next.distance / gesture.distance), 0.72, 1.8);
-    }
-    gesture = {
-      type: 'two', mode: gesture.mode, ...next,
-      originCenterY: gesture.originCenterY,
-      originDistance: gesture.originDistance,
-      originAngle: gesture.originAngle
-    };
+    pendingTwoFingerGesture = true;
   }
   scheduleFrame();
 }, { passive: false });
