@@ -1,0 +1,499 @@
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import './style.css';
+
+const viewer = document.querySelector('#viewer');
+const statusEl = document.querySelector('#status');
+const loadingEl = document.querySelector('#loading');
+const progressEl = document.querySelector('#progress');
+const percentEl = document.querySelector('#percent');
+const errorEl = document.querySelector('#error');
+const errorDetail = document.querySelector('#error-detail');
+const floorBadge = document.querySelector('#floor-indicator');
+const calloutLayer = document.querySelector('#callouts');
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xeef1f5);
+const camera = new THREE.PerspectiveCamera(42, 1, 0.01, 10000);
+const renderer = new THREE.WebGLRenderer({
+  antialias: false, alpha: false, powerPreference: 'low-power', stencil: false, depth: true
+});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.35));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1;
+renderer.setClearColor(0xeef1f5, 1);
+viewer.appendChild(renderer.domElement);
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x9aa6b5, 1.85));
+const sun = new THREE.DirectionalLight(0xffffff, 1.15);
+sun.position.set(7, 12, 8);
+scene.add(sun);
+
+// Geometry is merged per level, never across levels. The source model has three
+// occupied levels and a separate roof group. Their actual height is measured
+// after loading instead of being baked into the interaction code.
+const LEVEL_BOUNDARIES = [3.8, 7.6, 11.15];
+const FLOOR_COUNT = 3;
+const STACK_CLEARANCE = 0.14;
+const building = new THREE.Group();
+building.name = 'BuildingWithIndependentFloors';
+scene.add(building);
+
+let modelCenter = new THREE.Vector3();
+let fitDistance = 25;
+let minDistance = 0.5;
+let maxDistance = 250;
+let activeFloor = 1; // middle occupied level, zero-based
+let snapFloor = null;
+let floorGroups = [];
+let levelAnchors = [];
+let levelHeights = [];
+let layoutTargetY = null;
+let roomCallouts = [];
+let labelScale = 1;
+let framePending = false;
+let pointerMap = new Map();
+let gesture = null;
+let startCameraPosition = null;
+let startTarget = null;
+const cameraTarget = new THREE.Vector3();
+
+function scheduleFrame() {
+  if (framePending) return;
+  framePending = true;
+  requestAnimationFrame(renderFrame);
+}
+
+function smoothstep(a, b, x) {
+  const t = THREE.MathUtils.clamp((x - a) / (b - a), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+function updateFloorLayout() {
+  const explode = 1;
+  if (levelAnchors.length !== 4) return;
+
+  // A fractional activeFloor is not a separate visual mode: it is a blend
+  // between two complete "boundary" states. Thus the rising level visibly
+  // leaves the upper stack while the old current floor joins the lower stack.
+  const lowFloor = Math.floor(activeFloor);
+  const highFloor = Math.ceil(activeFloor);
+  const transition = activeFloor - lowFloor;
+  const positionForBoundary = (index, boundaryFloor) => {
+    if (index <= boundaryFloor) return levelAnchors[index];
+    const previousIndex = index - 1;
+    const previousCenter = previousIndex === boundaryFloor
+      ? levelAnchors[boundaryFloor]
+      : positionForBoundary(previousIndex, boundaryFloor);
+    const gap = previousIndex === boundaryFloor ? upperStackGap(index) : STACK_CLEARANCE;
+    return previousCenter + levelHeights[previousIndex] / 2 + gap + levelHeights[index] / 2;
+  };
+
+  floorGroups.forEach((group, index) => {
+    const separatedY = THREE.MathUtils.lerp(
+      positionForBoundary(index, lowFloor),
+      positionForBoundary(index, highFloor),
+      transition
+    );
+    group.position.y = separatedY - group.userData.sourceCenterY;
+  });
+
+  // Keep the selected floor in the middle while retaining any user pan. Only
+  // the change caused by the floor layout is applied to the camera.
+  const focusY = THREE.MathUtils.lerp(levelAnchors[lowFloor], levelAnchors[highFloor], transition);
+  const desiredTargetY = THREE.MathUtils.lerp(modelCenter.y, focusY, explode);
+  if (layoutTargetY !== null) {
+    const layoutShift = desiredTargetY - layoutTargetY;
+    camera.position.y += layoutShift;
+    cameraTarget.y += layoutShift;
+  }
+  layoutTargetY = desiredTargetY;
+
+  const shownFloor = Math.round(activeFloor) + 1;
+  floorBadge.textContent = `Этаж ${shownFloor} / ${FLOOR_COUNT}`;
+  floorBadge.classList.toggle('is-moving', Math.abs(activeFloor - Math.round(activeFloor)) > 0.025);
+  updateCallouts();
+}
+
+// The nearest upper floor is positioned from the viewport, not from a fixed
+// model unit. Its lower edge lands close to the top UI, so only a slim piece
+// of the upper stack remains visible while the selected level is centred.
+function upperStackGap(upperIndex) {
+  const distance = camera.position.distanceTo(cameraTarget);
+  const viewDirectionY = Math.abs(cameraUp().y) || 1;
+  const visibleHeightInY = 2 * distance * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / viewDirectionY;
+  const upperHalfHeight = (levelHeights[upperIndex] || 0) / 2;
+  return visibleHeightInY * 0.32 + upperHalfHeight;
+}
+
+function renderFrame() {
+  framePending = false;
+  if (snapFloor !== null) {
+    activeFloor += (snapFloor - activeFloor) * 0.19;
+    if (Math.abs(snapFloor - activeFloor) < 0.001) {
+      activeFloor = snapFloor;
+      snapFloor = null;
+    }
+  }
+  updateFloorLayout();
+  renderer.render(scene, camera);
+  if (snapFloor !== null) scheduleFrame();
+}
+
+function resize() {
+  const width = viewer.clientWidth;
+  const height = viewer.clientHeight;
+  if (!width || !height) return;
+  camera.aspect = width / height;
+  camera.updateProjectionMatrix();
+  renderer.setSize(width, height, false);
+  scheduleFrame();
+}
+window.addEventListener('resize', resize, { passive: true });
+resize();
+
+function fitCamera(object) {
+  const bounds = new THREE.Box3().setFromObject(object);
+  if (bounds.isEmpty()) throw new Error('В загруженной модели не обнаружена геометрия.');
+  const size = bounds.getSize(new THREE.Vector3());
+  modelCenter = bounds.getCenter(new THREE.Vector3());
+  const fov = THREE.MathUtils.degToRad(camera.fov);
+  // Start as a centred, compact diorama that occupies about half the narrow
+  // viewport dimension, leaving room for screen-space callouts.
+  const halfScreenCoverage = 0.54;
+  fitDistance = Math.max(
+    size.y / (2 * Math.tan(fov / 2) * halfScreenCoverage),
+    size.x / (2 * Math.tan(fov / 2) * camera.aspect * halfScreenCoverage)
+  );
+  cameraTarget.copy(modelCenter);
+  // Nearly facade-on, with a modest downward view. The angle stays fixed;
+  // the building itself is rotated with a two-finger twist.
+  const direction = new THREE.Vector3(0.12, 0.43, 0.895).normalize();
+  camera.position.copy(cameraTarget).addScaledVector(direction, fitDistance);
+  camera.lookAt(cameraTarget);
+  camera.near = Math.max(largest / 1500, 0.005);
+  camera.far = Math.max(largest * 80, 1000);
+  camera.updateProjectionMatrix();
+  startCameraPosition = camera.position.clone();
+  startTarget = cameraTarget.clone();
+  layoutTargetY = modelCenter.y;
+  updateFloorLayout();
+}
+
+function measureLevelAnchors() {
+  const levelBounds = floorGroups.map((group) => {
+    const bounds = new THREE.Box3().setFromObject(group);
+    return bounds;
+  });
+  const sourceAnchors = levelBounds.map((bounds) => bounds.getCenter(new THREE.Vector3()).y);
+  levelHeights = levelBounds.map((bounds) => bounds.getSize(new THREE.Vector3()).y);
+  if (sourceAnchors.some((value) => !Number.isFinite(value))) {
+    throw new Error('Не удалось определить высоту этажей модели.');
+  }
+  levelAnchors = [sourceAnchors[0]];
+  for (let index = 1; index < floorGroups.length; index++) {
+    levelAnchors[index] = levelAnchors[index - 1] + levelHeights[index - 1] / 2 +
+      STACK_CLEARANCE + levelHeights[index] / 2;
+  }
+  floorGroups.forEach((group, index) => {
+    group.userData.sourceCenterY = sourceAnchors[index];
+  });
+}
+
+function collectRoomLabels(root) {
+  root.updateMatrixWorld(true);
+  const labels = [];
+  root.traverse((obj) => {
+    if (!obj.name.startsWith('Label ')) return;
+    const position = obj.getWorldPosition(new THREE.Vector3());
+    labels.push({ name: obj.name.slice(6), position, level: getLevelIndex(position.y) });
+  });
+  return labels;
+}
+
+function createRoomCallouts(labels) {
+  roomCallouts.forEach(({ element }) => element.remove());
+  roomCallouts = labels.filter((label) => label.level < FLOOR_COUNT).map((label) => {
+    const anchor = new THREE.Object3D();
+    anchor.position.copy(label.position);
+    floorGroups[label.level].add(anchor);
+    const element = document.createElement('div');
+    element.className = 'room-callout';
+    element.textContent = label.name;
+    calloutLayer.append(element);
+    return { ...label, anchor, element };
+  });
+}
+
+function updateCallouts() {
+  if (!roomCallouts.length) return;
+  building.updateMatrixWorld(true);
+  const selectedLevel = Math.round(activeFloor);
+  const width = viewer.clientWidth;
+  const height = viewer.clientHeight;
+  roomCallouts.forEach(({ level, anchor, element }) => {
+    if (level !== selectedLevel) {
+      element.hidden = true;
+      return;
+    }
+    const point = anchor.getWorldPosition(new THREE.Vector3()).project(camera);
+    const visible = point.z >= -1 && point.z <= 1 && Math.abs(point.x) <= 1.08 && Math.abs(point.y) <= 1.08;
+    element.hidden = !visible;
+    if (!visible) return;
+    element.style.left = `${(point.x * 0.5 + 0.5) * width}px`;
+    element.style.top = `${(-point.y * 0.5 + 0.5) * height - 14}px`;
+    element.style.setProperty('--label-scale', labelScale.toFixed(2));
+  });
+}
+
+function getLevelIndex(worldCenterY) {
+  if (worldCenterY < LEVEL_BOUNDARIES[0]) return 0;
+  if (worldCenterY < LEVEL_BOUNDARIES[1]) return 1;
+  if (worldCenterY < LEVEL_BOUNDARIES[2]) return 2;
+  return 3;
+}
+
+function optimizeByFloor(root) {
+  root.updateMatrixWorld(true);
+  const grouped = Array.from({ length: 4 }, () => new Map());
+  const special = Array.from({ length: 4 }, () => []);
+  let mergedCount = 0;
+
+  root.traverse((obj) => {
+    if (!obj.isMesh || !obj.geometry || obj.isSkinnedMesh || obj.morphTargetInfluences) return;
+    if (obj.name.startsWith('Label ')) return;
+    const sourceMaterials = Array.isArray(obj.material) ? obj.material : [obj.material];
+    const worldBounds = new THREE.Box3().setFromObject(obj);
+    const level = getLevelIndex(worldBounds.getCenter(new THREE.Vector3()).y);
+
+    if (sourceMaterials.length !== 1 || !sourceMaterials[0]) {
+      special[level].push(obj);
+      return;
+    }
+
+    const geometry = obj.geometry.clone();
+    geometry.applyMatrix4(obj.matrixWorld);
+    const material = sourceMaterials[0];
+    const attrKey = Object.keys(geometry.attributes).sort().join(',');
+    const key = `${material.uuid}|${geometry.index ? 'i' : 'n'}|${attrKey}`;
+    if (!grouped[level].has(key)) grouped[level].set(key, { material, geometries: [] });
+    grouped[level].get(key).geometries.push(geometry);
+  });
+
+  for (let level = 0; level < 4; level++) {
+    const levelRoot = new THREE.Group();
+    levelRoot.name = level < 3 ? `Floor_${level + 1}` : 'Roof';
+    levelRoot.userData.levelIndex = level;
+
+    for (const entry of grouped[level].values()) {
+      const geometries = entry.geometries;
+      if (geometries.length === 1) {
+        levelRoot.add(new THREE.Mesh(geometries[0], entry.material));
+        mergedCount++;
+      } else {
+        const merged = mergeGeometries(geometries, false);
+        if (merged) {
+          merged.computeBoundingSphere();
+          levelRoot.add(new THREE.Mesh(merged, entry.material));
+          geometries.forEach(g => g.dispose());
+          mergedCount++;
+        } else {
+          geometries.forEach(g => {
+            levelRoot.add(new THREE.Mesh(g, entry.material));
+            mergedCount++;
+          });
+        }
+      }
+    }
+
+    for (const obj of special[level]) {
+      const clone = obj.clone();
+      clone.position.set(0, 0, 0);
+      clone.rotation.set(0, 0, 0);
+      clone.scale.set(1, 1, 1);
+      clone.matrix.copy(obj.matrixWorld);
+      clone.matrixAutoUpdate = false;
+      levelRoot.add(clone);
+      mergedCount++;
+    }
+
+    building.add(levelRoot);
+    floorGroups.push(levelRoot);
+  }
+  return mergedCount;
+}
+
+function cameraRight() {
+  return new THREE.Vector3().setFromMatrixColumn(camera.matrix, 0).normalize();
+}
+function cameraUp() {
+  return new THREE.Vector3().setFromMatrixColumn(camera.matrix, 1).normalize();
+}
+function panByPixels(dx, dy) {
+  const height = Math.max(viewer.clientHeight, 1);
+  const worldPerPixel = 2 * camera.position.distanceTo(cameraTarget) *
+    Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / height;
+  const shift = cameraRight().multiplyScalar(-dx * worldPerPixel);
+  camera.position.add(shift);
+  cameraTarget.add(shift);
+}
+function pointerPoint(pointer) { return { x: pointer.clientX, y: pointer.clientY }; }
+function twoPointerMetrics() {
+  const points = [...pointerMap.values()].slice(0, 2);
+  const dx = points[1].x - points[0].x;
+  const dy = points[1].y - points[0].y;
+  return {
+    centerX: (points[0].x + points[1].x) / 2,
+    centerY: (points[0].y + points[1].y) / 2,
+    distance: Math.hypot(dx, dy),
+    angle: Math.atan2(dy, dx)
+  };
+}
+function normalizeAngle(angle) {
+  while (angle > Math.PI) angle -= Math.PI * 2;
+  while (angle < -Math.PI) angle += Math.PI * 2;
+  return angle;
+}
+function rebaseGesture() {
+  if (pointerMap.size === 1) {
+    const p = [...pointerMap.values()][0];
+    gesture = { type: 'one', x: p.x, y: p.y };
+  } else if (pointerMap.size >= 2) {
+    const metrics = twoPointerMetrics();
+    gesture = {
+      type: 'two', mode: null, ...metrics,
+      originCenterY: metrics.centerY,
+      originDistance: metrics.distance,
+      originAngle: metrics.angle
+    };
+  } else gesture = null;
+}
+
+const canvas = renderer.domElement;
+canvas.addEventListener('pointerdown', (event) => {
+  event.preventDefault();
+  canvas.setPointerCapture(event.pointerId);
+  pointerMap.set(event.pointerId, pointerPoint(event));
+  snapFloor = null;
+  rebaseGesture();
+});
+canvas.addEventListener('pointermove', (event) => {
+  if (!pointerMap.has(event.pointerId)) return;
+  event.preventDefault();
+  pointerMap.set(event.pointerId, pointerPoint(event));
+
+  if (pointerMap.size === 1 && gesture?.type === 'one') {
+    const p = [...pointerMap.values()][0];
+    panByPixels(p.x - gesture.x, p.y - gesture.y);
+    gesture = { type: 'one', x: p.x, y: p.y };
+  } else if (pointerMap.size >= 2 && gesture?.type === 'two') {
+    const next = twoPointerMetrics();
+    const dy = next.centerY - gesture.centerY;
+    const twist = normalizeAngle(next.angle - gesture.angle);
+    const pinch = next.distance - gesture.distance;
+    const totalDy = next.centerY - gesture.originCenterY;
+    const totalPinch = next.distance - gesture.originDistance;
+    const totalTwist = normalizeAngle(next.angle - gesture.originAngle);
+
+    // Pointer events arrive one finger at a time. Locking the gesture after
+    // its first clear intent prevents a simple two-finger vertical drag from
+    // producing alternating, accidental angle changes.
+    if (!gesture.mode) {
+      if (Math.abs(totalDy) >= 7 && Math.abs(totalDy) > Math.abs(totalPinch) * 0.7 && Math.abs(totalDy) > Math.abs(totalTwist) * 80) {
+        gesture.mode = 'floor';
+      } else if (Math.abs(totalPinch) >= 8 && Math.abs(totalPinch) > Math.abs(totalDy) * 0.8) {
+        gesture.mode = 'zoom';
+      } else if (Math.abs(totalTwist) >= 0.08 && Math.abs(totalDy) < 7 && Math.abs(totalPinch) < 8) {
+        gesture.mode = 'rotate';
+      }
+    }
+
+    if (gesture.mode === 'floor') {
+      // One floor now takes roughly 70 CSS pixels rather than a long scroll.
+      activeFloor = THREE.MathUtils.clamp(activeFloor + dy / 70, 0, FLOOR_COUNT - 1);
+    } else if (gesture.mode === 'rotate') {
+      // Moving fingers clockwise rotates the building clockwise on screen.
+      building.rotation.y -= twist;
+    } else if (gesture.mode === 'zoom' && gesture.distance > 8 && next.distance > 8) {
+      // Pinch changes only the screen-plane room labels; the building keeps
+      // its fixed, centred diorama scale.
+      labelScale = THREE.MathUtils.clamp(labelScale * (next.distance / gesture.distance), 0.72, 1.8);
+    }
+    gesture = {
+      type: 'two', mode: gesture.mode, ...next,
+      originCenterY: gesture.originCenterY,
+      originDistance: gesture.originDistance,
+      originAngle: gesture.originAngle
+    };
+  }
+  scheduleFrame();
+}, { passive: false });
+function finishPointer(event) {
+  if (!pointerMap.has(event.pointerId)) return;
+  pointerMap.delete(event.pointerId);
+  if (pointerMap.size === 0) {
+    snapFloor = Math.round(activeFloor);
+    rebaseGesture();
+    scheduleFrame();
+  } else rebaseGesture();
+}
+canvas.addEventListener('pointerup', finishPointer);
+canvas.addEventListener('pointercancel', finishPointer);
+canvas.addEventListener('lostpointercapture', finishPointer);
+
+function resetView() {
+  if (!startCameraPosition || !startTarget) return;
+  camera.position.copy(startCameraPosition);
+  cameraTarget.copy(startTarget);
+  building.rotation.set(0, 0, 0);
+  activeFloor = 1;
+  snapFloor = null;
+  layoutTargetY = modelCenter.y;
+  updateFloorLayout();
+  scheduleFrame();
+}
+document.querySelector('#reset').addEventListener('click', resetView);
+
+const loader = new GLTFLoader();
+// BASE_URL stays relative in the production build, so the model also loads
+// when GitHub Pages serves this repository from /repository-name/.
+loader.load(`${import.meta.env.BASE_URL}models/building.glb`, (gltf) => {
+  try {
+    const roomLabels = collectRoomLabels(gltf.scene);
+    const meshCount = optimizeByFloor(gltf.scene);
+    measureLevelAnchors();
+    createRoomCallouts(roomLabels);
+    fitCamera(building);
+    statusEl.textContent = 'Модель готова к просмотру';
+    loadingEl.classList.add('hidden');
+    document.querySelector('#hint').classList.remove('hidden');
+    floorBadge.classList.remove('hidden');
+    console.info(`Model loaded: ${meshCount} render meshes, 3 floors + roof.`);
+    scheduleFrame();
+  } catch (error) {
+    console.error(error);
+    showError(error.message || 'Ошибка подготовки модели.');
+  }
+}, (event) => {
+  if (event.total > 0) {
+    const value = Math.round((event.loaded / event.total) * 100);
+    progressEl.style.width = `${value}%`;
+    percentEl.textContent = `${value}%`;
+  }
+}, (error) => {
+  console.error(error);
+  showError('Не удалось прочитать встроенный файл building.glb.');
+});
+
+function showError(message) {
+  loadingEl.classList.add('hidden');
+  errorDetail.textContent = message;
+  errorEl.classList.remove('hidden');
+  statusEl.textContent = 'Ошибка загрузки';
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) scheduleFrame();
+});

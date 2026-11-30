@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#eef1f5">
+  <title>Meridian Learning Center — 3D</title>
+</head>
+<body>
+  <main id="app">
+    <div id="viewer"></div>
+    <div id="callouts" aria-live="polite"></div>
+
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon"><span></span><span></span><span></span></div>
+        <div class="brand-copy">
+          <div class="brand-title">Meridian Learning Center</div>
+          <div class="brand-status" id="status">Подготовка модели…</div>
+        </div>
+      </div>
+      <button class="reset-button" id="reset" aria-label="Вернуть исходный вид" title="Вернуть исходный вид">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 10a7.5 7.5 0 1 1 .8 5.2M4.5 4.5V10h5.5"/></svg>
+      </button>
+    </header>
+
+    <div class="floor-indicator hidden" id="floor-indicator">Этаж 2 / 3</div>
+
+    <section class="loading-card" id="loading">
+      <div class="loader"></div>
+      <div class="loading-title" id="loading-title">Загружаем здание</div>
+      <div class="progress-track"><div id="progress"></div></div>
+      <div class="loading-percent" id="percent">0%</div>
+    </section>
+
+    <section class="error-card hidden" id="error">
+      <strong>Не удалось открыть модель</strong>
+      <span id="error-detail"></span>
+    </section>
+
+    <footer class="gesture-hint" id="hint">
+      <span class="gesture-icon">↔</span>
+      <span>Один палец — горизонтально</span>
+      <i></i>
+      <span class="pinch-icon">↔</span>
+      <span>2 пальца — этаж · поворот · подписи</span>
+    </footer>
+  </main>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>
